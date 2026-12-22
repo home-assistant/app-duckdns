@@ -40,3 +40,4 @@ schema:
   ipv4: str?
   ipv6: str?
 startup: services
+supervisor_api_tcp: false
