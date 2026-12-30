@@ -11,6 +11,47 @@ SYS_KEYFILE=$(jq --raw-output '.lets_encrypt.keyfile' $CONFIG_PATH)
 
 # https://github.com/lukas2511/dehydrated/blob/master/docs/examples/hook.sh
 
+# Wait until the DuckDNS name servers serve the expected TXT record.
+#
+# The authoritative servers are queried directly, since the local resolver may
+# return cached answers or override the domain (split DNS). The local resolver
+# is only used if no authoritative server can be reached.
+#
+# This is a best-effort check: Let's Encrypt does the actual validation, so a
+# timeout must not prevent the renewal from being attempted.
+wait_for_txt_record() {
+    local NAME="${1}" VALUE="${2}" DEADLINE=$((SECONDS + 120))
+    local SERVER ANSWER FOUND MISSING
+
+    while (( SECONDS < DEADLINE )); do
+        FOUND=0
+        MISSING=0
+        for SERVER in $(dig +short +time=2 +tries=2 NS duckdns.org | grep '\.$'); do
+            # Ignore servers which can't be reached
+            ANSWER="$(dig "@${SERVER}" +short +time=2 +tries=1 TXT "$NAME" 2>/dev/null)" || continue
+            if grep -qF -- "$VALUE" <<< "$ANSWER"; then
+                FOUND=$((FOUND + 1))
+            else
+                MISSING=$((MISSING + 1))
+            fi
+        done
+
+        if (( FOUND + MISSING == 0 )); then
+            ANSWER="$(dig +short +time=2 +tries=2 TXT "$NAME" 2>/dev/null)" || ANSWER=""
+            if grep -qF -- "$VALUE" <<< "$ANSWER"; then
+                FOUND=1
+            fi
+        fi
+
+        if (( FOUND > 0 && MISSING == 0 )); then
+            return 0
+        fi
+        sleep 5
+    done
+
+    echo " + WARNING: Could not confirm the TXT record for $NAME, continuing anyway"
+}
+
 deploy_challenge() {
     local DOMAIN="${1}" TOKEN_FILENAME="${2}" TOKEN_VALUE="${3}" ALIAS
     ALIAS="$(jq --raw-output --exit-status "[.aliases[]|{(.domain):.alias}]|add.\"$DOMAIN\"" $CONFIG_PATH)" || ALIAS="$DOMAIN"
@@ -36,11 +77,8 @@ deploy_challenge() {
     #   be found in the $TOKEN_FILENAME file.
 
 	curl -s "https://www.duckdns.org/update?domains=$ALIAS&token=$SYS_TOKEN&txt=$TOKEN_VALUE"
-	timeout 120s bash -c -- "
-		while ! dig -t txt \"_acme-challenge.$ALIAS\" | grep -F -- \"$TOKEN_VALUE\" > /dev/null; do
-			sleep 5;
-		done
-	"
+	echo ""
+	wait_for_txt_record "_acme-challenge.$ALIAS" "$TOKEN_VALUE"
 }
 
 clean_challenge() {
